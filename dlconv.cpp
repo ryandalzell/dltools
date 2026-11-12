@@ -5,6 +5,8 @@
  */
 
 #include <string.h>
+#include <unistd.h>
+#include <pthread.h>
 
 #include "dlutil.h"
 #include "dlconv.h"
@@ -12,6 +14,9 @@
 #ifdef HAVE_LIBYUV
 #include <libyuv.h>
 #endif
+
+/* most threads used to pack one picture */
+#define CONVERT_THREADS 16
 
 static void convert_i444_uyvy(const unsigned char *i444, unsigned char *uyvy, int width, int height)
 {
@@ -69,32 +74,86 @@ void convert_yuv10_v210(const unsigned char *yuv[3], const int stride[3], unsign
     convert_yuv10_v210_rows(yuv, stride, v210, ((width+47)/48)*128, width, height, pixelformat);
 }
 
-/* pack 10-bit planar yuv into rows of v210 which are rowbytes apart, so a field can be packed into every other row */
-void convert_yuv10_v210_rows(const unsigned char *yuv[3], const int stride[3], unsigned char *v210, int rowbytes, int width, int height, pixelformat_t pixelformat)
+/* clip a 10-bit sample to the legal range, without the bounds check of sample10 */
+static inline uint32_t clip10(uint16_t v)
 {
+    v &= 0x3ff;
+    return uint32_t(v<4? 4 : v>1019? 1019 : v);
+}
+
+typedef struct {
+    const unsigned char **yuv;
+    const int *stride;
+    unsigned char *v210;
+    int rowbytes, width, chroma_shift;
+    int y0, y1;
+} v210_job_t;
+
+/* pack a range of rows */
+static void *convert_v210_job(void *arg)
+{
+    const v210_job_t *j = (const v210_job_t *) arg;
+    const int width = j->width;
     const int packedbytes = ((width+47)/48)*128;
-
-    /* chroma is subsampled vertically in 4:2:0 but not in 4:2:2 */
-    const int chroma_shift = pixelformat==YU15? 1 : 0;
     const int chroma_width = (width+1)/2;
+    const int groups = width/6;
 
-    for (int y=0; y<height; y++) {
-        const uint16_t *ly = (const uint16_t *) (yuv[0] + stride[0]*y);
-        const uint16_t *cb = (const uint16_t *) (yuv[1] + stride[1]*(y>>chroma_shift));
-        const uint16_t *cr = (const uint16_t *) (yuv[2] + stride[2]*(y>>chroma_shift));
-        uint32_t *out = (uint32_t *) (v210 + rowbytes*y);
+    for (int y=j->y0; y<j->y1; y++) {
+        const uint16_t *ly = (const uint16_t *) (j->yuv[0] + j->stride[0]*y);
+        const uint16_t *cb = (const uint16_t *) (j->yuv[1] + j->stride[1]*(y>>j->chroma_shift));
+        const uint16_t *cr = (const uint16_t *) (j->yuv[2] + j->stride[2]*(y>>j->chroma_shift));
+        uint32_t *out = (uint32_t *) (j->v210 + j->rowbytes*y);
 
-        /* every four words of v210 hold six pixels */
-        for (int x=0, c=0; x<width; x+=6, c+=3) {
-            *(out++) = sample10(cr,c+0,chroma_width)<<20 | sample10(ly,x+0,width)<<10 | sample10(cb,c+0,chroma_width);
-            *(out++) = sample10(ly,x+2,width)<<20 | sample10(cb,c+1,chroma_width)<<10 | sample10(ly,x+1,width);
-            *(out++) = sample10(cb,c+2,chroma_width)<<20 | sample10(ly,x+3,width)<<10 | sample10(cr,c+1,chroma_width);
-            *(out++) = sample10(ly,x+5,width)<<20 | sample10(cr,c+2,chroma_width)<<10 | sample10(ly,x+4,width);
+        /* every four words of v210 hold six pixels, whole groups need no bounds checks */
+        for (int g=0; g<groups; g++, ly+=6, cb+=3, cr+=3) {
+            *(out++) = clip10(cr[0])<<20 | clip10(ly[0])<<10 | clip10(cb[0]);
+            *(out++) = clip10(ly[2])<<20 | clip10(cb[1])<<10 | clip10(ly[1]);
+            *(out++) = clip10(cb[2])<<20 | clip10(ly[3])<<10 | clip10(cr[1]);
+            *(out++) = clip10(ly[5])<<20 | clip10(cr[2])<<10 | clip10(ly[4]);
+        }
+
+        /* a short last group repeats the last sample */
+        if (width%6) {
+            const int x = groups*6, c = groups*3;
+            *(out++) = sample10(cr,0,chroma_width-c)<<20 | sample10(ly,0,width-x)<<10 | sample10(cb,0,chroma_width-c);
+            *(out++) = sample10(ly,2,width-x)<<20 | sample10(cb,1,chroma_width-c)<<10 | sample10(ly,1,width-x);
+            *(out++) = sample10(cb,2,chroma_width-c)<<20 | sample10(ly,3,width-x)<<10 | sample10(cr,1,chroma_width-c);
+            *(out++) = sample10(ly,5,width-x)<<20 | sample10(cr,2,chroma_width-c)<<10 | sample10(ly,4,width-x);
         }
 
         /* clear the padding at the end of the row */
         unsigned char *tail = (unsigned char *) out;
-        memset(tail, 0, v210 + rowbytes*y + packedbytes - tail);
+        memset(tail, 0, j->v210 + j->rowbytes*y + packedbytes - tail);
+    }
+    return NULL;
+}
+
+/* pack 10-bit planar yuv into rows of v210 which are rowbytes apart, so a field can be packed into every other row */
+void convert_yuv10_v210_rows(const unsigned char *yuv[3], const int stride[3], unsigned char *v210, int rowbytes, int width, int height, pixelformat_t pixelformat)
+{
+    /* chroma is subsampled vertically in 4:2:0 but not in 4:2:2 */
+    const int chroma_shift = pixelformat==YU15? 1 : 0;
+
+    /* rows are independent, so large pictures are split between threads */
+    int nthreads = (int) sysconf(_SC_NPROCESSORS_ONLN);
+    if (nthreads>CONVERT_THREADS) nthreads = CONVERT_THREADS;
+    if (nthreads<1 || (long)width*height<500000) nthreads = 1;
+
+    v210_job_t jobs[CONVERT_THREADS];
+    pthread_t threads[CONVERT_THREADS];
+    bool started[CONVERT_THREADS] = {false};
+    for (int i=0; i<nthreads; i++) {
+        jobs[i] = (v210_job_t) { yuv, stride, v210, rowbytes, width, chroma_shift, height*i/nthreads, height*(i+1)/nthreads };
+        /* the first job runs on this thread, and so does any which fails to start */
+        if (i>0 && pthread_create(&threads[i], NULL, convert_v210_job, &jobs[i])==0)
+            started[i] = true;
+    }
+    convert_v210_job(&jobs[0]);
+    for (int i=1; i<nthreads; i++) {
+        if (started[i])
+            pthread_join(threads[i], NULL);
+        else
+            convert_v210_job(&jobs[i]);
     }
 }
 
