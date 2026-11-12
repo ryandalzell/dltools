@@ -50,6 +50,7 @@ bool preroll;
 unsigned int completed;
 unsigned int late, dropped, flushed;
 bool pause_mode = 0;
+double output_fps = 0.0;    /* frame rate of the display mode, set once it is chosen */
 
 typedef struct TimeCode_ {
     int ff;
@@ -244,6 +245,9 @@ void usage(int exitcode)
     exit(exitcode);
 }
 
+/* seconds of an empty video buffer and late frames before warning that decoding is too slow */
+#define STARVED_SECONDS 3
+
 void *display_status(void *arg)
 {
     IDeckLinkOutput *output = (IDeckLinkOutput *)arg;
@@ -251,6 +255,9 @@ void *display_status(void *arg)
     sleep(1);
 
     unsigned int framerate = completed;
+    unsigned int last_late = late;
+    int starved = 0;
+    bool warned = false;
     do {
         if (!pause_mode && !preroll) {
             char string[256];
@@ -268,6 +275,16 @@ void *display_status(void *arg)
 
             /* display status output */
             len += snprintf(string+len, sizeof(string)-len, "%dfps video buffer %d audio buffer %d time %s speed %.1f", completed-framerate, video_buffer, audio_buffer, describe_sts(time), speed);
+
+            /* the video buffer stays empty and frames keep being late when frames cannot be produced as fast as they are shown */
+            const unsigned int produced = completed-framerate;
+            starved = (video_buffer<=1 && late>last_late)? starved+1 : 0;
+            last_late = late;
+            if (starved>=STARVED_SECONDS && !warned && output_fps>0.0 && produced<0.9*output_fps) {
+                dlmessage("warning: cannot decode fast enough: %d fps are being played but the video mode needs %.2f fps", produced, output_fps);
+                warned = true;
+            }
+
             framerate = completed;
             if (late)
                 len += snprintf(string+len, sizeof(string)-len, " late %d frame%s", late, late>1? "s" : "");
@@ -1025,6 +1042,10 @@ int main(int argc, char *argv[])
             if (mode->GetName(&name)==S_OK)
                 dlmessage("info: video mode %s %s", name, halfframerate?"(half rate)":"");
             free((char *)name);
+
+            /* the status thread compares the frames played with the rate of the mode */
+            mode->GetFrameRate(&framerate_duration, &framerate_scale);
+            output_fps = (double)framerate_scale/framerate_duration;
 
             /* a decoder which weaves fields into frames needs the field the mode displays first */
             topfieldfirst = mode->GetFieldDominance()!=bmdLowerFieldFirst;

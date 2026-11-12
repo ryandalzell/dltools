@@ -467,7 +467,7 @@ void dldemux::queue_packet(int index)
     while (s->queued>MAX_QUEUE_BYTES && !s->queue.empty()) {
         /* only complain the once, the reader of this pid is not keeping up */
         if (!s->overflowed) {
-            dlmessage("warning: dropping data queued for pid %d, more than %d bytes are buffered", s->pid, MAX_QUEUE_BYTES);
+            dlmessage("warning: dropping data queued for pid %d, more than %d bytes are buffered, which means the decoder is not keeping up with the other pids", s->pid, MAX_QUEUE_BYTES);
             s->overflowed = true;
         }
         s->queued -= s->queue.front().size;
