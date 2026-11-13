@@ -257,6 +257,8 @@ protected:
     const unsigned char *ptr;
     int got_frame;
     int draining;           /* 1 at the end of the input, 2 once the decoder has been told */
+    bool restarting;        /* the decoder is being drained at a discontinuity, and is then reset */
+    bool snap;              /* the next picture is the first after a discontinuity, to be put on the frame grid */
 
     /* field coding, where each picture is one field and two are woven into a frame */
     bool fields;

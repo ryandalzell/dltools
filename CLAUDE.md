@@ -254,6 +254,13 @@ feed, `dlliba52` drops the part of an AC-3 frame it holds and syncs again, and `
 drops a partly filled AES3 packet and starts the next one. `dlmpeg2`, which is only used when
 the ffmpeg decoders are compiled out, does not do this yet.
 
+`dlffvideo` does not flush at a discontinuity until the pictures its decoder holds (about 19 for frame-threaded
+HEVC) have been given out: it drains the parser and decoder, then resets. The demux likewise queues the last PES packet
+of each pid at end of input before looping, as nothing else ends it. The rebased timestamps of a loop are not a whole
+number of frames on from the last picture, so for a plain frame stream (not woven) the first picture of a pass is
+moved to the nearest whole frame after the last and `pts_shift` carries that on, else the card reports the whole of
+the second pass late.
+
 ### Decoder probing
 
 `dldecode::attach()` **consumes input** — decoders parse forward looking for a

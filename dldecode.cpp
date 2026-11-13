@@ -1103,6 +1103,8 @@ void dlffvideo::init()
     ptr = NULL;
     got_frame = 0;
     draining = 0;
+    restarting = false;
+    snap = false;
     fields = false;
     first_field = -1;
     pending = false;
@@ -1339,21 +1341,10 @@ decode_t dlffvideo::decode(unsigned char *uyvy, size_t uyvysize)
             }
             ptr = buf;
 
+            /* the pictures the decoder holds belong to the end of the last pass, so give them out before it is reset */
             if (size && format->discontinuity()) {
-                av_parser_close(parser);
-                parser = av_parser_init(codecid);
-                if (parser==NULL)
-                    dlexit("failed to re-initialise the %s parser", avcodec_get_name(codecid));
-                avcodec_flush_buffers(codeccontext);
-                got_frame = 0;
-                last_sts = -1ll;
-                frames_since_pts = 0;
-                first_field = -1;
-                pending = false;
-                av_frame_unref(probed);
-                fields_left = 0;
-                field_start = true;
-                slot = 0;
+                draining = 1;
+                restarting = true;
             }
         }
 
@@ -1370,6 +1361,28 @@ decode_t dlffvideo::decode(unsigned char *uyvy, size_t uyvysize)
 
         /* at the end of the input send the frame the parser holds, then tell the decoder to give up the rest */
         if (!got_frame && draining) {
+            if (draining==2 && restarting) {
+                /* the decoder is empty, so start the new pass afresh, the parser too as it holds the end of the last */
+                av_parser_close(parser);
+                parser = av_parser_init(codecid);
+                if (parser==NULL)
+                    dlexit("failed to re-initialise the %s parser", avcodec_get_name(codecid));
+                avcodec_flush_buffers(codeccontext);
+                got_frame = 0;
+                last_sts = -1ll;
+                frames_since_pts = 0;
+                first_field = -1;
+                pending = false;
+                av_frame_unref(probed);
+                fields_left = 0;
+                field_start = true;
+                slot = 0;
+                draining = 0;
+                restarting = false;
+                /* the first picture of a plain frame stream is put a whole number of frames from the last */
+                snap = !fields && !pulldown;
+                continue;
+            }
             if (draining==2)
                 /* the decoder is empty */
                 break;
@@ -1423,6 +1436,23 @@ decode_t dlffvideo::decode(unsigned char *uyvy, size_t uyvysize)
 
             /* copy frame to the output buffer, 10-bit formats are packed as v210 */
             sts_t sts = frame->pts;
+
+            /* the card reports every frame late unless it is a whole number of frames from the last, and
+               a loop carries on from any point, so the first picture after one is moved to the next frame
+               of the grid and the rest of the pass moves with it */
+            if (!fields && !pulldown && sts>=0) {
+                if (snap) {
+                    const sts_t period = llround(180000.0/framerate);
+                    if (frame_sts>=0) {
+                        long long frames = llround((double)(sts-frame_sts)/period);
+                        if (frames<1)
+                            frames = 1;
+                        pts_shift = frame_sts + frames*period - sts;
+                    }
+                    snap = false;
+                }
+                sts += pts_shift;
+            }
 
             /* pulldown can start after the first pictures, which only works if the display mode is already interlaced */
             if (!fields && !pulldown && frame->repeat_pict==1) {
@@ -1482,6 +1512,8 @@ decode_t dlffvideo::decode(unsigned char *uyvy, size_t uyvysize)
                 //dlmessage("new video sts=%s", describe_sts(sts));
             }
 
+            if (!fields && !pulldown)
+                frame_sts = sts;
             results.timestamp = sts;
 
             /* measure render time */
