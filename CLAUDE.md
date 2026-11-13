@@ -235,31 +235,26 @@ decoding and waits for every scheduled frame but the one on screen to complete, 
 playback first if the input ended during the preroll.
 
 For transport streams the demux loops the input itself: at end of input it rewinds the
-one reader, discards the partly assembled packets and carries on, so every pid loops
-at the same point. Because the scheduler in `dlplay` needs monotonic timestamps (and
+one reader and carries on, so every pid loops at the same point. The last PES packet of
+each pid is only ended by the end of the input, so it is queued first, or the last picture of every pass is lost. Because the scheduler in `dlplay` needs monotonic timestamps (and
 exits on any that go backwards — see the loop debugging block in the playout loop),
 `dldemux::rebase_timestamp()` adds an offset to every PTS and DTS so that a new pass
-through the input continues from the highest timestamp of the previous pass. The
+through the input continues from the highest timestamp of the previous pass, which may be
+an audio one a little past the end of the video, so the video can hold for a few frames at the loop. The
 offset is common to all pids, so their relative timing is unchanged across the loop.
 
 The data either side of a loop is not continuous, and a decoder which is holding part
 of a frame will otherwise join the two and emit a frame with the wrong timestamp. So
 the first PES packet of each pid in a new pass is marked, `dlformat::discontinuity()`
 reports it for the packet just read, and a decoder throws away what it has buffered:
-`dlffvideo` re-initialises its parser and flushes the codec, `dlffaudio` drains its
+`dlffvideo` first gives out the pictures its frame threads still hold (about 19 for 4K HEVC,
+lost if it just flushed) and then re-initialises its parser and flushes the codec, `dlffaudio` drains its
 parser into the decoder and re-initialises it (the parser holds the last frame of a pass
 until told no more data follows; the decoder and resampler carry on, as audio frames
 reference nothing), `dlmpg123` re-opens its
 feed, `dlliba52` drops the part of an AC-3 frame it holds and syncs again, and `dlpcm`
 drops a partly filled AES3 packet and starts the next one. `dlmpeg2`, which is only used when
 the ffmpeg decoders are compiled out, does not do this yet.
-
-`dlffvideo` does not flush at a discontinuity until the pictures its decoder holds (about 19 for frame-threaded
-HEVC) have been given out: it drains the parser and decoder, then resets. The demux likewise queues the last PES packet
-of each pid at end of input before looping, as nothing else ends it. The rebased timestamps of a loop are not a whole
-number of frames on from the last picture, so for a plain frame stream (not woven) the first picture of a pass is
-moved to the nearest whole frame after the last and `pts_shift` carries that on, else the card reports the whole of
-the second pass late.
 
 ### Decoder probing
 
@@ -367,6 +362,10 @@ at the start time of the audio, which the card holds as nothing follows it. Ther
 frame completion to wait on, so the loop sleeps 250ms between top-ups of the audio buffer,
 and with `-c` it stops when the buffer has emptied after the last pass.
 
+The status thread warns once, "cannot decode fast enough", when the video buffer has been empty and
+frames late for `STARVED_SECONDS` (3) with fewer than 90% of the mode's frames played (`output_fps`). Frames late with
+a full buffer is not that: it is the frame grid, or the timestamps.
+
 Frame memory comes from `dlalloc`, a custom `IDeckLinkVideoBufferAllocator` (the SDK
 14.3+ interface, replacing the old memory allocator) handing out a fixed pool of 256
 `dlvideobuf` objects.
@@ -408,8 +407,9 @@ of frames on but need not be (the end of gladiator.1080i60.ts gives 31.38 frames
 then the whole second pass is late. So after a discontinuity the field clock
 is moved to the nearest whole frame from the last output frame, and `pts_shift` carries
 that on the timestamps of the rest of the pass, which moves the video up to half a frame
-against the audio. This is only done where fields are woven; nothing keeps the other paths
-on the grid.
+against the audio. `dlffvideo` does the same for a plain frame stream, putting the first picture of
+a pass the nearest whole frame after the last (2160p59.94 was otherwise late for the whole second pass),
+with the video again up to half a frame off the audio. Field-coded HEVC and `dlmpeg2` frames are not kept on the grid.
 
 `dlmpeg2`, the `FFMPEG=0` decoder, has the sequence header before any picture, so it weaves
 every interlaced sequence as fields from the start, repeat or not, and reports pulldown at
