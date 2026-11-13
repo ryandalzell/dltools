@@ -515,6 +515,13 @@ int dldemux::fill(int index)
 
         /* read the next transport packet */
         if (next_packet(packet, source)<0) {
+            /* the end of the input ends the pes packet under assembly of every pid, which is
+               otherwise lost with the last frame of the pass, and is given out before looping */
+            for (int i=0; i<num_streams; i++)
+                queue_packet(i);
+            if (!stream[index].queue.empty())
+                break;
+
             /* loop the input, for every pid at once, unless that was the last pass */
             if (++rewinds>1)
                 return -1;
