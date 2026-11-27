@@ -319,7 +319,15 @@ the SDI makes the enc->dec chain tested restart, like a change of mode.
 Decoders produce planar YUV (`I420`/`I422`/`I444`, or `YU15`/`YU20` for 10-bit) and
 `dlconv.cpp` packs it to what the card wants: `bmdFormat8BitYUV` (UYVY, rowbytes
 `width*2`) or `bmdFormat10BitYUV` (v210, rowbytes `((width+47)/48)*128`). libyuv is
-used where available with hand-written fallbacks in the same file. Field-based
+used where available with hand-written fallbacks in the same file. The v210 pack has an
+SSSE3 inner loop (`pack_v210_groups_ssse3`, `target("ssse3")` and chosen at run time, so
+the Makefile has no `-march`), byte identical to the scalar loop, which still does the
+groups near the end of a row so the loads never leave it. It is limited by memory
+bandwidth, about 4 ms for a 4K picture on one core, so it uses at most
+`SIMD_CONVERT_THREADS` (2): more threads barely help and take CPU from the decoder's
+frame threads, which at 2160p59.94 need nearly all of it. The scalar pack is compute bound
+and uses half the online CPUs, as a guess at one per core (hyperthreads nearly double its
+CPU for little gain), up to `CONVERT_THREADS` (16, from a 40 thread machine). Field-based
 variants (`convert_top_field_*`, `convert_bot_field_*`) exist for interlaced output.
 
 HEVC has no interlaced coding tools, so interlaced HEVC is coded as fields, each a picture of
