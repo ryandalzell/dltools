@@ -106,14 +106,17 @@ Plain Makefile, no configure step and no test suite.
 ```sh
 make                # optimised build of all tools
 make debug          # same objects, no -O2/-ffast-math/-fomit-frame-pointer
-make clean          # required when switching between all and debug (see below)
+make DEBUG=1 dlplay # debug build of one tool or object
+make clean
 make dlplay         # build a single tool
 sudo make install   # installs to $(PREFIX)/bin, default prefix /usr/local
 ```
 
-`all`, `debug` and `depend` differ only in `CXXFLAGS` but write to the same `.o`
-files, so make will not rebuild when you switch between them. Always `make clean`
-first.
+The flags are chosen when the Makefile is read, not per target: optimised unless the
+goals include `debug` or `DEBUG=1` is given, so `make dlconv.o` is optimised like `all`.
+Release and debug write the same `.o` files, but every object depends on `.cxxflags`,
+which holds the compile command and is only rewritten when it changes, so switching
+recompiles everything without a `make clean`.
 
 The Decklink SDK is expected at `/usr/local/decklink/include` (`SDKDIR` in the
 Makefile); `DeckLinkAPIDispatch.cpp` is compiled out of there into the build.

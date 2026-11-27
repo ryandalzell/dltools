@@ -23,9 +23,14 @@ ifeq ($(PLATFORM),i686)
 CXXFLAGS += -D_FILE_OFFSET_BITS=64
 endif
 
-all  : CXXFLAGS += -O2 -ffast-math -fomit-frame-pointer
-debug: CXXFLAGS +=
-depend:CXXFLAGS += -MMD
+# optimised unless the goals include debug or DEBUG=1 is given, decided here rather than
+# per target so that a single tool or object is built the same way as all
+ifeq ($(DEBUG)$(filter debug,$(MAKECMDGOALS)),)
+CXXFLAGS += -O2 -ffast-math -fomit-frame-pointer
+endif
+ifneq ($(filter depend,$(MAKECMDGOALS)),)
+CXXFLAGS += -MMD
+endif
 LFLAGS = -lm -ldl -lpthread
 
 # Options
@@ -47,7 +52,15 @@ all   : $(APPS) dlplay
 debug : $(APPS) dlplay
 depend: $(APPS) dlplay
 clean :
-	rm -f $(APPS) $(foreach i,$(APPS),$i.o) dlplay dlplay.o dldecode.o $(OBJS)
+	rm -f $(APPS) $(foreach i,$(APPS),$i.o) dlplay dlplay.o dldecode.o $(OBJS) .cxxflags
+
+.PHONY: all debug depend clean install dist FORCE
+
+# every object depends on the compiler flags, which are only rewritten when they change,
+# so switching between a release and a debug build recompiles without a clean
+.cxxflags: FORCE
+	@echo '$(CXX) $(CXXFLAGS)' | cmp -s - $@ || echo '$(CXX) $(CXXFLAGS)' > $@
+FORCE:
 
 install: all
 	[ -d $(PREFIX)/bin ] || install -d $(PREFIX)/bin
@@ -58,10 +71,10 @@ $(APPS):
 
 $(APPS): % : %.o $(OBJS)
 
-DeckLinkAPIDispatch.o: $(SDKDIR)/DeckLinkAPIDispatch.cpp
+DeckLinkAPIDispatch.o: $(SDKDIR)/DeckLinkAPIDispatch.cpp .cxxflags
 	$(CXX) -c -o $@ $(CXXFLAGS) $<
 
-%.o: %.cpp
+%.o: %.cpp .cxxflags
 	$(CXX) -c -o $@ $(CXXFLAGS) $<
 
 dlplay: dlplay.o dldecode.o $(OBJS)

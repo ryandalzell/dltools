@@ -7,3 +7,4 @@ dlsync
 *.o
 *~
 .gdb_history
+.cxxflags
